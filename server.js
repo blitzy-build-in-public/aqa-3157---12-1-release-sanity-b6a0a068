@@ -93,7 +93,7 @@ server.on('error', (err) => {
     process.exit(1);
   }
 
-  process.stderr.write(`Server error: ${err.message}\n`);
+  process.stderr.write('Server error; exiting\n');
   process.exit(1);
 });
 
