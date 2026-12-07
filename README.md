@@ -6,7 +6,7 @@
 
 ## Prerequisites
 
-Node.js >=18, and no other tooling; check your version with `node --version`. `package.json` records the same floor as `"node": ">=18.0.0"`, so any maintained Node.js release works.
+Node.js >=18; check your version with `node --version`. `package.json` records the same floor as `"node": ">=18.0.0"`, so any maintained Node.js release works. The Try it commands below use `curl`, a command-line HTTP client that already ships with macOS and most Linux distributions; any HTTP client works in its place, so nothing needs installing to follow them.
 
 ## Installation
 
@@ -56,13 +56,14 @@ curl -i http://localhost:3000/invalid
 HTTP/1.1 404 Not Found
 Content-Type: text/plain
 Content-Length: 9
+...
 
 Not Found
 ```
 
-Matching is exact in both method and path, so `GET /hello/` and `POST /hello` are answered `404 Not Found` too. Node.js adds a `Date` header to each response, plus a `Connection` header chosen by the client.
+Matching is exact in both method and path, so `GET /hello/` and `POST /hello` are answered `404 Not Found` too. This block is abbreviated: Node.js adds a `Date` header to each response, a `Connection` header chosen by the request, and a `Keep-Alive` header when that connection is kept open, so the `...` line stands in for them.
 
-Each request also prints one line to the terminal where the server runs, before it is matched, for example `2025-01-01T12:00:00.000Z GET /hello`: the timestamp in ISO-8601 form, the method, and the pathname, with the query string left out.
+Each request also writes one line to standard output (stdout) — the terminal where the server runs — before it is matched, for example `2025-01-01T12:00:00.000Z GET /hello`: the timestamp in ISO-8601 form, the method, and the pathname, with the query string left out.
 
 ## Configure
 
@@ -80,6 +81,8 @@ That prints `Server listening on port 8080`. Anything else — `abc`, `80`, `300
 ```
 Invalid PORT "abc": use an integer between 1024 and 65535
 ```
+
+If the port is already in use, for example because another copy of the server holds it, the program writes `Port <PORT> is already in use. Set a different PORT.` to stderr, with `<PORT>` replaced by the port it tried to bind, and exits with code 1; choose another port with `PORT`.
 
 ## Shutdown
 
