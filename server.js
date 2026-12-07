@@ -4,6 +4,9 @@ const MIN_PORT = 1024;
 const MAX_PORT = 65535;
 const DEFAULT_PORT = 3000;
 const SHUTDOWN_FALLBACK_MS = 2000;
+const OK_BODY = 'Hello world';
+const NOT_FOUND_BODY = 'Not Found';
+const ERROR_BODY = 'Internal Server Error';
 
 function resolvePort(rawValue) {
   if (rawValue === undefined) {
@@ -37,17 +40,17 @@ function handleRequest(req, res) {
       // writeHead fixes the header block at once, so the byte length goes in here or Node frames the body as chunked.
       res.writeHead(200, {
         'Content-Type': 'text/plain',
-        'Content-Length': Buffer.byteLength('Hello world')
+        'Content-Length': Buffer.byteLength(OK_BODY)
       });
-      res.end('Hello world');
+      res.end(OK_BODY);
       return;
     }
 
     res.writeHead(404, {
       'Content-Type': 'text/plain',
-      'Content-Length': Buffer.byteLength('Not Found')
+      'Content-Length': Buffer.byteLength(NOT_FOUND_BODY)
     });
-    res.end('Not Found');
+    res.end(NOT_FOUND_BODY);
   } catch {
     // Once headers are on the wire a second status line would corrupt the response, so it is torn down instead.
     if (res.headersSent) {
@@ -57,9 +60,9 @@ function handleRequest(req, res) {
 
     res.writeHead(500, {
       'Content-Type': 'text/plain',
-      'Content-Length': Buffer.byteLength('Internal Server Error')
+      'Content-Length': Buffer.byteLength(ERROR_BODY)
     });
-    res.end('Internal Server Error');
+    res.end(ERROR_BODY);
   }
 }
 
