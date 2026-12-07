@@ -1,5 +1,3 @@
-'use strict';
-
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
@@ -22,6 +20,10 @@ const PROBE_RETRIES = 2;
 const POLL_INTERVAL_MS = 25;
 const LINE_TIMEOUT_MS = 10000;
 const KILL_GRACE_MS = 2000;
+// SIGKILL is the last resort, so teardown bounds the exit that should follow it and fails the check instead of waiting forever.
+const KILL_BOUND_MS = KILL_GRACE_MS + 3000;
+const REQUEST_TIMEOUT_MS = 5000;
+const SIGINT_BOUND_MS = 3000;
 
 const LISTENING_PATTERN = /^Server listening on port \d+$/m;
 const ADDRESS_IN_USE_PATTERN = /is already in use\. Set a different PORT\./;
@@ -44,22 +46,18 @@ function buildChildEnv(overrides) {
 // Every spawn goes through here so stdout and stderr accumulate separately and are never merged into one string.
 function collect(command, args, options) {
   const child = spawn(command, args, options);
-  const output = { stdout: '', stderr: '', error: null };
-
-  child.on('error', (err) => {
-    output.error = err;
-  });
+  const record = { child, stdout: '', stderr: '' };
 
   child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
   child.stdout.on('data', (chunk) => {
-    output.stdout += chunk;
+    record.stdout += chunk;
   });
   child.stderr.on('data', (chunk) => {
-    output.stderr += chunk;
+    record.stderr += chunk;
   });
 
-  return { child, output };
+  return record;
 }
 
 function spawnServerProcess(env) {
@@ -71,6 +69,31 @@ function spawnServerProcess(env) {
 
 function hasLine(stream, line) {
   return stream.split('\n').includes(line);
+}
+
+// Fenced blocks in document order, content lines only, so a documented command can be paired with the block that shows its output.
+function fencedBlocks(markdown) {
+  const blocks = [];
+  let current = null;
+
+  for (const line of markdown.split('\n')) {
+    if (line.startsWith('```')) {
+      if (current === null) {
+        current = [];
+      } else {
+        blocks.push(current);
+        current = null;
+      }
+
+      continue;
+    }
+
+    if (current !== null) {
+      current.push(line);
+    }
+  }
+
+  return blocks;
 }
 
 function hasListeningLine(stdout) {
@@ -120,7 +143,25 @@ function waitForClose(child) {
   });
 }
 
-function waitForLine(output, predicate, timeoutMs = LINE_TIMEOUT_MS) {
+// Bounds any wait, so a child that never settles the awaited event fails the check that awaited it instead of hanging the suite.
+function bounded(promise, timeoutMs, message) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function waitForLine(record, predicate, timeoutMs = LINE_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const deadline = Date.now() + timeoutMs;
     let polling;
@@ -133,7 +174,13 @@ function waitForLine(output, predicate, timeoutMs = LINE_TIMEOUT_MS) {
 
       done = true;
       clearInterval(polling);
+      record.child.removeListener('error', onChildError);
       settle(value);
+    };
+
+    // A spawn that never started writes nothing to either pipe, so the child's own error is the only outcome the poll can report.
+    const onChildError = (err) => {
+      finish(reject, err);
     };
 
     const check = () => {
@@ -141,15 +188,10 @@ function waitForLine(output, predicate, timeoutMs = LINE_TIMEOUT_MS) {
         return;
       }
 
-      if (output.error) {
-        finish(reject, output.error);
-        return;
-      }
-
       let matched;
 
       try {
-        matched = predicate(output.stdout, output.stderr);
+        matched = predicate(record.stdout, record.stderr);
       } catch (err) {
         finish(reject, err);
         return;
@@ -161,74 +203,68 @@ function waitForLine(output, predicate, timeoutMs = LINE_TIMEOUT_MS) {
       }
 
       if (Date.now() >= deadline) {
-        finish(reject, new Error(`no matching line within ${timeoutMs} ms\nstdout:\n${output.stdout}\nstderr:\n${output.stderr}`));
+        finish(reject, new Error(`no matching line within ${timeoutMs} ms\nstdout:\n${record.stdout}\nstderr:\n${record.stderr}`));
       }
     };
 
+    record.child.once('error', onChildError);
     polling = setInterval(check, POLL_INTERVAL_MS);
     check();
   });
 }
 
-function waitForListeningOrExit(child, output) {
-  return new Promise((resolve, reject) => {
-    const deadline = Date.now() + LINE_TIMEOUT_MS;
-    let polling;
-    let done = false;
+// Resolves on the first of the two outcomes criterion 5 accepts: the listening line, or the child's own exit.
+function waitForListeningOrExit(record) {
+  let childError = null;
+  let closeOutcome = null;
 
-    const finish = (settle, value) => {
-      if (done) {
-        return;
-      }
-
-      done = true;
-      clearInterval(polling);
-      settle(value);
-    };
-
-    const check = () => {
-      if (done) {
-        return;
-      }
-
-      if (hasListeningLine(output.stdout)) {
-        finish(resolve, { listening: true });
-        return;
-      }
-
-      if (output.error) {
-        finish(reject, output.error);
-        return;
-      }
-
-      if (Date.now() >= deadline) {
-        finish(reject, new Error(`server.js neither listened nor exited within ${LINE_TIMEOUT_MS} ms\nstdout:\n${output.stdout}\nstderr:\n${output.stderr}`));
-      }
-    };
-
-    child.once('close', (code, signal) => finish(resolve, { listening: false, code, signal }));
-    child.once('error', (err) => finish(reject, err));
-    polling = setInterval(check, POLL_INTERVAL_MS);
-    check();
+  const closed = new Promise((resolve, reject) => {
+    record.child.once('close', (code, signal) => {
+      // A close can outrun the pipe, so the captured stdout decides whether the child listened after all.
+      closeOutcome = hasListeningLine(record.stdout) ? { listening: true } : { listening: false, code, signal };
+      resolve(closeOutcome);
+    });
+    record.child.once('error', (err) => {
+      childError = err;
+      reject(err);
+    });
   });
+
+  // The predicate also releases the poll once the child has closed, so no poll outlives the outcome it raced against.
+  const listening = waitForLine(record, (stdout) => {
+    if (closeOutcome !== null) {
+      return closeOutcome;
+    }
+
+    return hasListeningLine(stdout) ? { listening: true } : null;
+  }, LINE_TIMEOUT_MS).catch((err) => {
+    if (err === childError) {
+      throw err;
+    }
+
+    throw new Error(`server.js neither listened nor exited within ${LINE_TIMEOUT_MS} ms\nstdout:\n${record.stdout}\nstderr:\n${record.stderr}`);
+  });
+
+  return Promise.race([listening, closed]);
 }
 
 function isAddressInUseExit(outcome) {
   return outcome.code === 1
-    && !hasListeningLine(outcome.output.stdout)
-    && ADDRESS_IN_USE_PATTERN.test(outcome.output.stderr);
+    && !hasListeningLine(outcome.stdout)
+    && ADDRESS_IN_USE_PATTERN.test(outcome.stderr);
 }
 
 // Never retries: the checks that use it assert on the exit itself, so a retry would mask the behaviour under test.
 async function startServerOrExit(env) {
-  const { child, output } = spawnServerProcess(env);
+  const record = spawnServerProcess(env);
 
   try {
-    const outcome = await waitForListeningOrExit(child, output);
+    const outcome = await waitForListeningOrExit(record);
 
-    return { child, output, ...outcome };
+    // The outcome is attached to the record itself, so a check keeps holding the object the pipes are still writing into.
+    return Object.assign(record, outcome);
   } catch (err) {
-    await killAndWait(child);
+    await killAndWait(record.child);
     throw err;
   }
 }
@@ -242,13 +278,15 @@ async function startServer(env = {}) {
     const outcome = await startServerOrExit({ ...env, PORT: String(port) });
 
     if (outcome.listening) {
-      return { child: outcome.child, output: outcome.output, port };
+      outcome.port = port;
+
+      return outcome;
     }
 
-    lastStderr = outcome.output.stderr;
+    lastStderr = outcome.stderr;
 
     if (!isAddressInUseExit(outcome)) {
-      throw new Error(`server.js exited with code ${outcome.code} before it listened\nstdout:\n${outcome.output.stdout}\nstderr:\n${outcome.output.stderr}`);
+      throw new Error(`server.js exited with code ${outcome.code} before it listened\nstdout:\n${outcome.stdout}\nstderr:\n${outcome.stderr}`);
     }
   }
 
@@ -257,15 +295,15 @@ async function startServer(env = {}) {
 
 // Never waits for a listening line and never retries, because the checks that use it expect the process to exit.
 async function spawnServer(env) {
-  const { child, output } = spawnServerProcess(env);
-  const exited = waitForClose(child);
+  const record = spawnServerProcess(env);
+  const exited = waitForClose(record.child);
   // Bounded so a process that unexpectedly keeps running is killed and fails the check instead of hanging the suite.
-  const guard = setTimeout(() => child.kill('SIGKILL'), LINE_TIMEOUT_MS);
+  const guard = setTimeout(() => record.child.kill('SIGKILL'), LINE_TIMEOUT_MS);
 
   try {
     const { code, signal } = await exited;
 
-    return { child, output, code, signal };
+    return Object.assign(record, { code, signal });
   } finally {
     clearTimeout(guard);
   }
@@ -289,26 +327,37 @@ function request(port, pathname, method = 'GET', agent) {
       });
     });
 
+    // A response that never ends would hang the gate, so a stalled socket fails the check with the request it was waiting on.
+    req.setTimeout(REQUEST_TIMEOUT_MS, () => {
+      req.destroy(new Error(`no response for ${method} ${pathname} within ${REQUEST_TIMEOUT_MS} ms`));
+    });
+
     req.on('error', reject);
     req.end();
   });
 }
 
-async function killAndWait(child) {
-  if (child.exitCode !== null || child.signalCode !== null) {
+// The one bounded teardown behind both kill helpers: a child that ignores SIGTERM is killed after the grace period, and the exit
+// that should follow is itself bounded so a wedged process fails the check by name instead of hanging the suite.
+async function terminate(child, signal) {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
     return;
   }
 
   const exited = waitForExit(child);
 
-  child.kill('SIGTERM');
-  const escalation = setTimeout(() => child.kill('SIGKILL'), KILL_GRACE_MS);
+  signal('SIGTERM');
+  const escalation = setTimeout(() => signal('SIGKILL'), KILL_GRACE_MS);
 
   try {
-    await exited;
+    await bounded(exited, KILL_BOUND_MS, `child process ${child.pid} did not exit within ${KILL_BOUND_MS} ms of SIGTERM`);
   } finally {
     clearTimeout(escalation);
   }
+}
+
+async function killAndWait(child) {
+  await terminate(child, (signal) => child.kill(signal));
 }
 
 function signalProcessGroup(child, signal) {
@@ -328,20 +377,7 @@ function signalProcessGroup(child, signal) {
 
 // npm start runs the server as a child of npm, so the whole group is signalled or the server survives npm and keeps the port.
 async function killProcessGroup(child) {
-  if (child.exitCode !== null || child.signalCode !== null) {
-    return;
-  }
-
-  const exited = waitForExit(child);
-
-  signalProcessGroup(child, 'SIGTERM');
-  const escalation = setTimeout(() => signalProcessGroup(child, 'SIGKILL'), KILL_GRACE_MS);
-
-  try {
-    await exited;
-  } finally {
-    clearTimeout(escalation);
-  }
+  await terminate(child, (signal) => signalProcessGroup(child, signal));
 }
 
 test('GET /hello returns 200 with the fixed body', async () => {
@@ -352,6 +388,7 @@ test('GET /hello returns 200 with the fixed body', async () => {
 
     strictEqual(response.status, 200);
     strictEqual(response.headers['content-type'], 'text/plain');
+    strictEqual(response.headers['content-length'], '11', 'the explicit Content-Length keeps the 200 body from being chunked');
     strictEqual(response.body, 'Hello world');
   } finally {
     await killAndWait(server.child);
@@ -365,12 +402,16 @@ test('catch-all answers 404 Not Found', async () => {
     { method: 'POST', pathname: '/hello' },
     { method: 'GET', pathname: '/hello/' }
   ];
+  // Anchored at both ends, so a bracketed timestamp or a query-bearing pathname cannot satisfy it.
+  const logLineFor = (method, pathname) => new RegExp(`^\\d{4}-\\d{2}-\\d{2}T[\\d:.]+Z ${method} ${pathname}$`, 'm');
 
   try {
     for (const { method, pathname } of unmatched) {
       const response = await request(server.port, pathname, method);
 
       strictEqual(response.status, 404, `${method} ${pathname} must answer 404`);
+      strictEqual(response.headers['content-type'], 'text/plain', `${method} ${pathname} must answer Content-Type text/plain`);
+      strictEqual(response.headers['content-length'], '9', `${method} ${pathname} must declare Content-Length 9`);
       strictEqual(response.body, 'Not Found', `${method} ${pathname} must answer Not Found`);
     }
 
@@ -378,6 +419,18 @@ test('catch-all answers 404 Not Found', async () => {
 
     strictEqual(withQuery.status, 200, 'GET /hello?x=1 is the same request as GET /hello');
     strictEqual(withQuery.body, 'Hello world');
+
+    // The requests above are awaited and stdout is one FIFO pipe, so the last line's arrival proves the earlier lines are captured.
+    const lastUnmatched = unmatched[unmatched.length - 1];
+
+    await waitForLine(server, (stdout) => logLineFor(lastUnmatched.method, lastUnmatched.pathname).test(stdout), 5000);
+
+    for (const { method, pathname } of unmatched) {
+      ok(
+        logLineFor(method, pathname).test(server.stdout),
+        `every request must be logged before routing, and no "${method} ${pathname}" line is in stdout:\n${server.stdout}`
+      );
+    }
   } finally {
     await killAndWait(server.child);
   }
@@ -387,15 +440,27 @@ test('request log line matches the ISO-8601 format', async () => {
   const server = await startServer();
 
   try {
-    await request(server.port, '/hello');
-    await waitForLine(server.output, (stdout) => LOG_LINE_PATTERN.test(stdout), 5000);
+    // The query string is part of req.url, so this is the request that separates a logger slicing the pathname from one logging the URL.
+    await request(server.port, '/hello?x=1');
+    await waitForLine(server, (stdout) => LOG_LINE_PATTERN.test(stdout), 5000);
 
-    match(server.output.stdout, LOG_LINE_PATTERN);
+    match(server.stdout, LOG_LINE_PATTERN);
 
-    const logLine = server.output.stdout.split('\n').find((line) => line.endsWith('GET /hello'));
+    const logLine = server.stdout.split('\n').find((line) => /GET \/hello/.test(line));
 
-    ok(logLine !== undefined, `no log line for GET /hello in stdout:\n${server.output.stdout}`);
+    ok(logLine !== undefined, `no log line for GET /hello in stdout:\n${server.stdout}`);
     ok(!logLine.includes('?'), `the log line must leave the query string out: ${logLine}`);
+
+    // stdout is one FIFO pipe, so this later request's line proves every write for the first request is already captured.
+    await request(server.port, '/invalid');
+    await waitForLine(server, (stdout) => /^\d{4}-\d{2}-\d{2}T[\d:.]+Z GET \/invalid$/m.test(stdout), 5000);
+
+    strictEqual(server.stderr, '', `a healthy run writes nothing to stderr, got ${JSON.stringify(server.stderr)}`);
+    strictEqual(
+      server.stdout.split('\n').filter((line) => LOG_LINE_PATTERN.test(line)).length,
+      1,
+      `each request logs exactly one line, so stdout must hold exactly one GET /hello line:\n${server.stdout}`
+    );
   } finally {
     await killAndWait(server.child);
   }
@@ -405,15 +470,15 @@ test('invalid PORT values exit 1 with the fixed message', async () => {
   const invalidValues = ['abc', '80', '70000'];
 
   for (const value of invalidValues) {
-    const { code, output } = await spawnServer({ PORT: value });
+    const { code, stdout, stderr } = await spawnServer({ PORT: value });
 
     strictEqual(code, 1, `PORT=${value} must exit 1`);
     strictEqual(
-      output.stderr.replace(/\n$/, ''),
+      stderr.replace(/\n$/, ''),
       `Invalid PORT "${value}": use an integer between ${MIN_PORT} and ${MAX_PORT}`,
       `PORT=${value} must report the invalid-port message`
     );
-    strictEqual(output.stdout, '', `PORT=${value} must write nothing to stdout`);
+    strictEqual(stdout, '', `PORT=${value} must write nothing to stdout`);
   }
 });
 
@@ -423,13 +488,13 @@ test('default and explicit ports bind as configured', async () => {
   try {
     if (defaultRun.listening) {
       ok(
-        hasLine(defaultRun.output.stdout, 'Server listening on port 3000'),
-        `expected the 3000 default, but stdout was ${JSON.stringify(defaultRun.output.stdout)}`
+        hasLine(defaultRun.stdout, 'Server listening on port 3000'),
+        `expected the 3000 default, but stdout was ${JSON.stringify(defaultRun.stdout)}`
       );
     } else {
       strictEqual(defaultRun.code, 1, `the default-port run exited with code ${defaultRun.code} and signal ${defaultRun.signal}`);
       strictEqual(
-        defaultRun.output.stderr.replace(/\n$/, ''),
+        defaultRun.stderr.replace(/\n$/, ''),
         'Port 3000 is already in use. Set a different PORT.',
         'port 3000 was probably occupied on this machine, in which case this exit is accepted as proof the default was applied'
       );
@@ -442,13 +507,15 @@ test('default and explicit ports bind as configured', async () => {
   const listeningLine = `Server listening on port ${explicit.port}`;
 
   try {
-    await waitForLine(explicit.output, (stdout) => hasLine(stdout, listeningLine), 5000);
-    ok(hasLine(explicit.output.stdout, listeningLine), `stdout was ${JSON.stringify(explicit.output.stdout)}`);
+    await waitForLine(explicit, (stdout) => hasLine(stdout, listeningLine), 5000);
+    ok(hasLine(explicit.stdout, listeningLine), `stdout was ${JSON.stringify(explicit.stdout)}`);
   } finally {
     await killAndWait(explicit.child);
   }
 });
 
+// The listener's other branch — any server error that is not EADDRINUSE, one line on stderr and exit 1 — cannot be provoked through
+// the product's own inputs, and no test hook may be added to reach it, so its evidence is the read of server.js's error listener.
 test('a port already in use exits 1 with the EADDRINUSE message', async () => {
   const holder = net.createServer();
 
@@ -460,10 +527,10 @@ test('a port already in use exits 1 with the EADDRINUSE message', async () => {
   const port = holder.address().port;
 
   try {
-    const { code, output } = await spawnServer({ PORT: String(port) });
+    const { code, stderr } = await spawnServer({ PORT: String(port) });
 
     strictEqual(code, 1);
-    strictEqual(output.stderr.replace(/\n$/, ''), `Port ${port} is already in use. Set a different PORT.`);
+    strictEqual(stderr.replace(/\n$/, ''), `Port ${port} is already in use. Set a different PORT.`);
   } finally {
     await new Promise((resolve) => holder.close(resolve));
   }
@@ -483,12 +550,13 @@ test('SIGINT logs Shutting down and exits 0 within 3 seconds', { skip: process.p
 
     server.child.kill('SIGINT');
 
-    const { code } = await exited;
+    // A stalled shutdown has to fail this check by name, because the teardown below cannot run while the exit is still awaited.
+    const { code } = await bounded(exited, SIGINT_BOUND_MS, `the child did not exit within ${SIGINT_BOUND_MS} ms of SIGINT`);
     const elapsedMs = Date.now() - startedAt;
 
     strictEqual(code, 0, `SIGINT must exit 0, got ${code} after ${elapsedMs} ms`);
     ok(elapsedMs < 3000, `shutdown took ${elapsedMs} ms, which exceeds the 3 second bound`);
-    await waitForLine(server.output, (stdout) => SHUTTING_DOWN_PATTERN.test(stdout), 3000);
+    await waitForLine(server, (stdout) => SHUTTING_DOWN_PATTERN.test(stdout), 3000);
   } finally {
     agent.destroy();
     await killAndWait(server.child);
@@ -547,7 +615,7 @@ test('package.json fields are exact', () => {
 test('npm start starts the server', async () => {
   const port = await probeFreePort();
   // npm reads package.json from its working directory, so it is started at the project root however the suite was invoked.
-  const { child, output } = collect(
+  const record = collect(
     process.platform === 'win32' ? 'npm.cmd' : 'npm',
     ['start', '--silent'],
     {
@@ -559,9 +627,9 @@ test('npm start starts the server', async () => {
   );
 
   try {
-    await waitForLine(output, (stdout) => hasLine(stdout, `Server listening on port ${port}`), 15000);
+    await waitForLine(record, (stdout) => hasLine(stdout, `Server listening on port ${port}`), 15000);
   } finally {
-    await killProcessGroup(child);
+    await killProcessGroup(record.child);
   }
 });
 
@@ -569,14 +637,27 @@ test('npm start starts the server', async () => {
 test('README contains the required sections and the working curl example', () => {
   const readme = fs.readFileSync(readmePath, 'utf8');
   const sections = ['Purpose', 'Prerequisites', 'Installation', 'Run', 'Try it', 'Configure', 'Shutdown', 'Run the tests'];
+  const examples = [
+    { command: 'curl http://localhost:3000/hello', expected: 'Hello world' },
+    { command: 'curl -i http://localhost:3000/invalid', expected: '404 Not Found' }
+  ];
+  const documented = fencedBlocks(readme);
 
   for (const section of sections) {
-    ok(readme.includes(`## ${section}`), `README.md must document the "${section}" section`);
+    ok(hasLine(readme, `## ${section}`), `README.md must document the "${section}" section`);
   }
 
-  ok(readme.includes('curl http://localhost:3000/hello'), 'README.md must show the curl example for GET /hello');
-  ok(readme.includes('Hello world'), 'README.md must state the expected Hello world output');
-  ok(readme.includes('curl -i http://localhost:3000/invalid'), 'README.md must show a request that answers 404');
-  ok(readme.includes('404 Not Found'), 'README.md must state the expected 404 output');
-});
+  for (const { command, expected } of examples) {
+    const commandIndex = documented.findIndex((block) => block.includes(command));
 
+    ok(commandIndex !== -1, `README.md must document ${command} as a line of its own`);
+
+    const printed = documented[commandIndex + 1];
+
+    ok(printed !== undefined, `README.md must print the output of ${command} in the block that follows it`);
+    ok(
+      printed.some((line) => line.includes(expected)),
+      `README.md must print ${expected} as the output of ${command} in the block that follows it`
+    );
+  }
+});
