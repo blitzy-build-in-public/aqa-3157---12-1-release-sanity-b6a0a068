@@ -19,6 +19,8 @@ const MAX_PORT = 65535;
 const PROBE_RETRIES = 2;
 const POLL_INTERVAL_MS = 25;
 const LINE_TIMEOUT_MS = 10000;
+// npm has to start node before the server can bind, so its readiness window is wider than a direct spawn's.
+const NPM_START_TIMEOUT_MS = 15000;
 const KILL_GRACE_MS = 2000;
 // SIGKILL is the last resort, so teardown bounds the exit that should follow it and fails the check instead of waiting forever.
 const KILL_BOUND_MS = KILL_GRACE_MS + 3000;
@@ -213,8 +215,8 @@ function waitForLine(record, predicate, timeoutMs = LINE_TIMEOUT_MS) {
   });
 }
 
-// Resolves on the first of the two outcomes criterion 5 accepts: the listening line, or the child's own exit.
-function waitForListeningOrExit(record) {
+// Resolves on the first of the two outcomes a spawned server can produce: the listening line, or the child's own exit.
+function waitForListeningOrExit(record, timeoutMs = LINE_TIMEOUT_MS) {
   let childError = null;
   let closeOutcome = null;
 
@@ -237,12 +239,12 @@ function waitForListeningOrExit(record) {
     }
 
     return hasListeningLine(stdout) ? { listening: true } : null;
-  }, LINE_TIMEOUT_MS).catch((err) => {
+  }, timeoutMs).catch((err) => {
     if (err === childError) {
       throw err;
     }
 
-    throw new Error(`server.js neither listened nor exited within ${LINE_TIMEOUT_MS} ms\nstdout:\n${record.stdout}\nstderr:\n${record.stderr}`);
+    throw new Error(`the spawned process neither listened nor exited within ${timeoutMs} ms\nstdout:\n${record.stdout}\nstderr:\n${record.stderr}`);
   });
 
   return Promise.race([listening, closed]);
@@ -293,6 +295,51 @@ async function startServer(env = {}) {
   throw new Error(`server.js could not bind a probed port in ${PROBE_RETRIES + 1} attempts\nstderr:\n${lastStderr}`);
 }
 
+// npm start runs the server as a grandchild, so the probe race is retried on a fresh port the way startServer retries its own.
+async function startServerViaNpm() {
+  let lastStderr = '';
+
+  for (let attempt = 0; attempt <= PROBE_RETRIES; attempt += 1) {
+    const port = await probeFreePort();
+    const listeningLine = `Server listening on port ${port}`;
+    // npm reads package.json from its working directory, so it is started at the project root however the suite was invoked.
+    const record = collect(
+      process.platform === 'win32' ? 'npm.cmd' : 'npm',
+      ['start', '--silent'],
+      {
+        cwd: projectRoot,
+        env: buildChildEnv({ PORT: String(port) }),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: process.platform !== 'win32'
+      }
+    );
+    let outcome;
+
+    try {
+      outcome = await waitForListeningOrExit(record, NPM_START_TIMEOUT_MS);
+    } catch (err) {
+      await killProcessGroup(record.child);
+      throw err;
+    }
+
+    if (outcome.listening && hasLine(record.stdout, listeningLine)) {
+      return Object.assign(record, outcome, { port });
+    }
+
+    await killProcessGroup(record.child);
+
+    lastStderr = record.stderr;
+
+    if (!isAddressInUseExit({ code: outcome.code, stdout: record.stdout, stderr: record.stderr })) {
+      throw new Error(
+        `npm start exited with code ${outcome.code} before it listened on port ${port}\nstdout:\n${record.stdout}\nstderr:\n${record.stderr}`
+      );
+    }
+  }
+
+  throw new Error(`npm start could not bind a probed port in ${PROBE_RETRIES + 1} attempts\nstderr:\n${lastStderr}`);
+}
+
 // Never waits for a listening line and never retries, because the checks that use it expect the process to exit.
 async function spawnServer(env) {
   const record = spawnServerProcess(env);
@@ -337,16 +384,24 @@ function request(port, pathname, method = 'GET', agent) {
   });
 }
 
-// The one bounded teardown behind both kill helpers: a child that ignores SIGTERM is killed after the grace period, and the exit
-// that should follow is itself bounded so a wedged process fails the check by name instead of hanging the suite.
+// The one bounded teardown behind both kill helpers: the signal goes out even when the leader has already exited, so a grandchild it
+// left behind is still reached, and a child that ignores SIGTERM is killed after the grace period, with the exit that should follow
+// itself bounded so a wedged process fails the check by name instead of hanging the suite.
 async function terminate(child, signal) {
-  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
+  if (child.pid === undefined) {
     return;
   }
 
   const exited = waitForExit(child);
+  const exitedBeforeSignal = child.exitCode !== null || child.signalCode !== null;
 
   signal('SIGTERM');
+
+  // Nothing is left to wait for, and a SIGKILL armed here could land on a recycled process group, so the signal above is all there is.
+  if (exitedBeforeSignal) {
+    return;
+  }
+
   const escalation = setTimeout(() => signal('SIGKILL'), KILL_GRACE_MS);
 
   try {
@@ -613,27 +668,16 @@ test('package.json fields are exact', () => {
 });
 
 test('npm start starts the server', async () => {
-  const port = await probeFreePort();
-  // npm reads package.json from its working directory, so it is started at the project root however the suite was invoked.
-  const record = collect(
-    process.platform === 'win32' ? 'npm.cmd' : 'npm',
-    ['start', '--silent'],
-    {
-      cwd: projectRoot,
-      env: buildChildEnv({ PORT: String(port) }),
-      stdio: ['ignore', 'pipe', 'pipe'],
-      detached: process.platform !== 'win32'
-    }
-  );
+  const record = await startServerViaNpm();
 
   try {
-    await waitForLine(record, (stdout) => hasLine(stdout, `Server listening on port ${port}`), 15000);
+    ok(hasLine(record.stdout, `Server listening on port ${record.port}`), `stdout was ${JSON.stringify(record.stdout)}`);
   } finally {
     await killProcessGroup(record.child);
   }
 });
 
-// The live curl run behind this example is the manual step of the acceptance criteria, so only the text is checked here.
+// The live curl run behind this example is a manual step, so only the documented text is checked here.
 test('README contains the required sections and the working curl example', () => {
   const readme = fs.readFileSync(readmePath, 'utf8');
   const sections = ['Purpose', 'Prerequisites', 'Installation', 'Run', 'Try it', 'Configure', 'Shutdown', 'Run the tests'];
